@@ -203,7 +203,7 @@ final class DeskCatStatisticsStore: @unchecked Sendable {
         }
         let stored = rows("SELECT value FROM metadata WHERE key='daily_partition_timezone'").first?["value"] as? String
         guard lastRowsOK else { sqlite3_close(connection); db = nil; return false }
-        let zone = stored ?? TimeZone.current.identifier
+        let zone = stored ?? "Asia/Shanghai"
         guard let timezone = TimeZone(identifier: zone) else { sqlite3_close(connection); db = nil; return false }
         let escaped = zone.replacingOccurrences(of: "'", with: "''")
         guard execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('daily_partition_timezone','\(escaped)')") else {
