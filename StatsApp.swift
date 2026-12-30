@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 private struct BackupDay: Decodable, Identifiable {
     let day: String
@@ -75,7 +76,8 @@ private struct StatisticRecord: Decodable {
 private struct RecordRequest: Identifiable {
     let day: String
     let category: String
-    var id: String { day + "/" + category }
+    let live: Bool
+    var id: String { day + "/" + category + "/" + String(live) }
 }
 
 private enum StatisticsTool {
@@ -87,13 +89,17 @@ private enum StatisticsTool {
             process.arguments = [script.path] + arguments
             let output = Pipe()
             process.standardOutput = output
-            process.standardError = output
+            let errors = Pipe()
+            process.standardError = errors
+            // Successful backup diagnostics must never contaminate JSON output.
+            let errorTask = Task.detached { errors.fileHandleForReading.readDataToEndOfFile() }
             try process.run()
             let data = output.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
+            let errorData = await errorTask.value
             guard process.terminationStatus == 0 else {
                 throw NSError(domain: "KeyCatStats", code: Int(process.terminationStatus),
-                    userInfo: [NSLocalizedDescriptionKey: String(decoding: data, as: UTF8.self)])
+                    userInfo: [NSLocalizedDescriptionKey: String(decoding: errorData.isEmpty ? data : errorData, as: UTF8.self)])
             }
             return data
         }.value
@@ -107,15 +113,24 @@ private enum StatisticsTool {
 
 @main
 struct KeyCatStatsApp: App {
+    @NSApplicationDelegateAdaptor(StatsLifecycle.self) private var lifecycle
     var body: some Scene {
-        WindowGroup("KeyCat 统计归档") {
+        WindowGroup("STATS 独立统计") {
             StatisticsView()
                 .frame(minWidth: 760, minHeight: 460)
         }
     }
 }
 
+@MainActor
+final class StatsLifecycle: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) { StandaloneCapture.shared.start() }
+    func applicationWillTerminate(_ notification: Notification) { StandaloneCapture.shared.stop() }
+}
+
 private struct StatisticsView: View {
+    @ObservedObject private var capture = StandaloneCapture.shared
+    @State private var live = true
     @State private var days: [BackupDay] = []
     @State private var selectedDay: String?
     @State private var summary: DaySummary?
@@ -146,6 +161,15 @@ private struct StatisticsView: View {
             .navigationSplitViewColumnWidth(min: 160, ideal: 200)
         } detail: {
             VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Toggle("独立采集", isOn: Binding(get: { capture.enabled }, set: { capture.setEnabled($0) }))
+                    Text(capture.status).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("数据来源", selection: $live) {
+                        Text("本机实时库").tag(true)
+                        Text("历史归档").tag(false)
+                    }.pickerStyle(.segmented).frame(maxWidth: 240)
+                }.padding(.horizontal)
                 if let issue {
                     Label(issue, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
@@ -155,14 +179,14 @@ private struct StatisticsView: View {
                 if let selectedDay, let summary {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(selectedDay).font(.largeTitle.bold()).monospacedDigit()
-                        Text("备份时间 " + summary.saved_at)
+                        Text((live ? "查询时间 " : "备份时间 ") + summary.saved_at)
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(.horizontal)
                     Table(categories) {
                         TableColumn("类别") { row in
                             Button(InputNames.category(row.category)) {
-                                recordRequest = RecordRequest(day: selectedDay, category: row.category)
+                                recordRequest = RecordRequest(day: selectedDay, category: row.category, live: live)
                             }
                             .buttonStyle(.link)
                         }
@@ -201,14 +225,17 @@ private struct StatisticsView: View {
             .disabled(isBackingUp)
         }
         .sheet(item: $recordRequest) { RecordView(request: $0) }
-        .task { await refresh() }
+        .task(id: live) { selectedDay = nil; summary = nil; await refresh(); await loadDay() }
         .task(id: selectedDay) { await loadDay() }
     }
 
     private func refresh() async {
         issue = nil
         do {
-            days = try await StatisticsTool.decode([BackupDay].self, ["days"])
+            let mode = live
+            let result = try await StatisticsTool.decode([BackupDay].self, (mode ? ["--live"] : []) + ["days"])
+            guard mode == live, !Task.isCancelled else { return }
+            days = result
             if !days.contains(where: { $0.day == selectedDay }) {
                 selectedDay = days.first?.day
             }
@@ -221,8 +248,9 @@ private struct StatisticsView: View {
         summary = nil
         guard let day = selectedDay else { return }
         do {
-            let result = try await StatisticsTool.decode(DaySummary.self, ["summary", day])
-            if selectedDay == day && !Task.isCancelled { summary = result }
+            let mode = live
+            let result = try await StatisticsTool.decode(DaySummary.self, (mode ? ["--live"] : []) + ["summary", day])
+            if selectedDay == day && mode == live && !Task.isCancelled { summary = result }
         } catch {
             if selectedDay == day && !Task.isCancelled { issue = error.localizedDescription }
         }
@@ -284,7 +312,7 @@ private struct RecordView: View {
         .task {
             do {
                 detail = try await StatisticsTool.decode(RecordDetail.self,
-                    ["records", request.day, "--", request.category])
+                    (request.live ? ["--live"] : []) + ["records", request.day, "--", request.category])
             } catch {
                 issue = error.localizedDescription
             }
