@@ -41,6 +41,9 @@ final class StandaloneCapture: NSObject, ObservableObject {
     private var lastScrollAt: [String: TimeInterval] = [:]
     private var monitors: [Any] = []
     private var active = false
+    @Published private(set) var rawPadEnabled = UserDefaults.standard.bool(forKey: "standaloneRawPadEnabled")
+    @Published private(set) var rawPadStatus = "未启用"
+    private let rawPad = RawTrackpadCapture.shared
 
     private var mayCapture: Bool {
         guard enabled else { return false }
@@ -67,6 +70,38 @@ final class StandaloneCapture: NSObject, ObservableObject {
         if value && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
         tick()
     }
+    func setRawPadEnabled(_ value: Bool) {
+        rawPadEnabled = value
+        UserDefaults.standard.set(value, forKey: "standaloneRawPadEnabled")
+        if active { configureRawPad() }
+    }
+    private func configureRawPad() {
+        if !rawPadEnabled { rawPad.stop(); collector?.resetSessions(); rawPadStatus = "未启用"; return }
+        rawPad.onFrame = { [weak self] points, timestamp, frame in
+            guard let self, self.active, self.mayCapture else { return }
+            if !points.isEmpty { self.padAt = ProcessInfo.processInfo.systemUptime }
+            self.physicalMotion.trackpad(points, timestamp: timestamp, frame: frame, recording: true)
+            self.collector?.rawContacts(points.count)
+        }
+        rawPad.onGesture = { [weak self] kind in
+            guard let self, self.active, self.mayCapture else { return }
+            self.collector?.popup(kind)
+        }
+        rawPad.onContact = { [weak self] fingers, seconds in
+            guard let self, self.active, self.mayCapture, fingers > 0 else { return }
+            if fingers > 1 { self.store?.record("trackpad_contact", "\(fingers)-finger session", "trackpad") }
+            let milliseconds = Int64((seconds * 1000).rounded())
+            if milliseconds > 0 {
+                var remaining = milliseconds
+                while remaining > 0 {
+                    let amount = min(remaining, 1_000_000)
+                    self.store?.record("trackpad_contact_ms", "\(fingers)-finger session", "trackpad", count: amount)
+                    remaining -= amount
+                }
+            }
+        }
+        rawPadStatus = rawPad.start() ? "原始触点采集中" : "原始触点不可用"
+    }
     func stop() {
         timer?.invalidate(); timer = nil
         detach()
@@ -77,6 +112,7 @@ final class StandaloneCapture: NSObject, ObservableObject {
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         source = nil; tap = nil
+        rawPad.stop(); rawPadStatus = rawPadEnabled ? "已暂停" : "未启用"
         for manager in hidManagers {
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             IOHIDManagerClose(manager, IOOptionBits(0))
@@ -107,6 +143,7 @@ final class StandaloneCapture: NSObject, ObservableObject {
         CFRunLoopAddSource(CFRunLoopGetMain(), s, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
         attachHID()
+        attachSpecialHID()
         let gestureMask: NSEvent.EventTypeMask = [.magnify, .rotate, .swipe, .smartMagnify]
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: gestureMask, handler: { [weak self] event in
             MainActor.assumeIsolated { self?.gesture(event) }
@@ -138,7 +175,9 @@ final class StandaloneCapture: NSObject, ObservableObject {
             store = db; collector = DeskCatInputCollector(store: db)
         }
         guard attach() else { status = "无法建立输入监听"; return }
+        let wasActive = active
         active = true; status = "独立采集中"
+        if !wasActive { configureRawPad() }
         physicalMotion.finishReports()
         physicalMotion.flush { [weak self] bucket, count in
             self?.store?.record(bucket.metric.category, bucket.metric.name, bucket.metric.source, timeMS: bucket.timeMS, count: count)
@@ -168,6 +207,24 @@ final class StandaloneCapture: NSObject, ObservableObject {
             if IOHIDManagerOpen(m, IOOptionBits(0)) == kIOReturnSuccess { hidManagers.append(m) }
             else { IOHIDManagerUnscheduleFromRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         }
+    }
+    private func attachSpecialHID() {
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(0))
+        let devices = [["VendorID":0x004C,"ProductID":0x029C],["DeviceUsagePage":1,"DeviceUsage":6],["DeviceUsagePage":1,"DeviceUsage":0x80],["DeviceUsagePage":12,"DeviceUsage":1],["DeviceUsagePage":0xFF00],["DeviceUsagePage":0xFF01]]
+        IOHIDManagerSetDeviceMatchingMultiple(manager, devices as CFArray)
+        let elements = specialUsages.keys.map { ["UsagePage":Int($0 >> 16),"Usage":Int($0 & 0xffff)] }
+        IOHIDManagerSetInputValueMatchingMultiple(manager, elements as CFArray)
+        IOHIDManagerRegisterInputValueCallback(manager, standaloneSpecialHID, Unmanaged.passUnretained(self).toOpaque())
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        if IOHIDManagerOpen(manager, IOOptionBits(0)) == kIOReturnSuccess { hidManagers.append(manager) }
+        else { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
+    }
+    fileprivate func specialHID(_ value: IOHIDValue) {
+        guard active, mayCapture, !IsSecureEventInputEnabled(), IOHIDValueGetLength(value) <= MemoryLayout<Int>.size else { return }
+        let element = IOHIDValueGetElement(value)
+        let id = (IOHIDElementGetUsagePage(element) << 16) | IOHIDElementGetUsage(element)
+        guard IOHIDValueGetIntegerValue(value) != 0, let name = specialUsages[id] else { return }
+        special(name)
     }
     fileprivate func hid(_ value: IOHIDValue, isPad: Bool) {
         guard active, mayCapture, IOHIDValueGetLength(value) <= MemoryLayout<Int>.size else { return }
@@ -199,6 +256,8 @@ final class StandaloneCapture: NSObject, ObservableObject {
     }
     private func gesture(_ event: NSEvent) {
         guard active, mayCapture else { return }
+        // Raw contact recognition and AppKit must not both count the same gesture.
+        if rawPad.running && event.type != .smartMagnify { return }
         switch event.type {
         case .magnify: collector?.popup("PadZoom")
         case .rotate: collector?.popup("PadRotate")
@@ -289,4 +348,58 @@ private let standaloneMouseHID: IOHIDValueCallback = { context, result, _, value
 private let standalonePadHID: IOHIDValueCallback = { context, result, _, value in
     guard result == kIOReturnSuccess, let context else { return }
     MainActor.assumeIsolated { Unmanaged<StandaloneCapture>.fromOpaque(context).takeUnretainedValue().hid(value, isPad: true) }
+}
+
+private let specialUsages: [UInt32: String] = [
+    // Keyboard / Keypad
+    0x00070039: "CapsLock",
+    0x00070090: "CapsLock",
+    0x00070091: "CapsLock",
+    0x0007003A: "F1",
+    0x0007003B: "F2",
+    0x0007003C: "F3",
+    0x0007003D: "F4",
+    0x0007003E: "F5",
+    0x0007003F: "F6",
+    0x00070040: "F7",
+    0x00070041: "F8",
+    0x00070042: "F9",
+    0x00070043: "F10",
+    0x00070044: "F11",
+    0x00070045: "F12",
+
+    // Consumer controls
+    0x000C019E: "ScreenLock",
+    0x000C0070: "F1",
+    0x000C006F: "F2",
+    0x000C029F: "F3",
+    0x000C0221: "F4",
+    0x000C00CF: "F5",
+    0x000C00B6: "F7",
+    0x000C00B4: "F7",
+    0x000C00CD: "F8",
+    0x000C00B5: "F9",
+    0x000C00B3: "F9",
+    0x000C00E2: "F10",
+    0x000C00EA: "F11",
+    0x000C00E9: "F12",
+
+    // Generic Desktop
+    0x0001009B: "F6",
+
+    // Apple Vendor Keyboard
+    0xFF010010: "F3",
+    0xFF010001: "F4",
+    0xFF010004: "F4",
+    0xFF010020: "F2",
+    0xFF010021: "F1",
+    0xFF010030: "CapsLock",
+
+    // Apple Vendor Top Case
+    0xFF000004: "F2",
+    0xFF000005: "F1"
+]
+private let standaloneSpecialHID: IOHIDValueCallback = { context, result, _, value in
+    guard result == kIOReturnSuccess, let context else { return }
+    MainActor.assumeIsolated { Unmanaged<StandaloneCapture>.fromOpaque(context).takeUnretainedValue().specialHID(value) }
 }
