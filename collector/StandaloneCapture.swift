@@ -1,6 +1,7 @@
 import Cocoa
 import Carbon
 import Combine
+import IOKit.hid
 
 // Standalone policy. No access to DeskCat's live database. Yield to the old
 // collector until its statistics are explicitly disabled; privacy is respected.
@@ -33,7 +34,11 @@ final class StandaloneCapture: NSObject, ObservableObject {
     private var specials: [String: TimeInterval] = [:]
     private var lastApp: String?
     private var lastTick = ProcessInfo.processInfo.systemUptime
-    private var lastPointer = "pointer_unknown"
+    private var mouseAt: TimeInterval = -100
+    private var padAt: TimeInterval = -100
+    private var hidManagers: [IOHIDManager] = []
+    private let physicalMotion = DeskCatPhysicalMotion()
+    private var lastScrollAt: [String: TimeInterval] = [:]
     private var monitors: [Any] = []
     private var active = false
 
@@ -72,6 +77,16 @@ final class StandaloneCapture: NSObject, ObservableObject {
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         source = nil; tap = nil
+        for manager in hidManagers {
+            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            IOHIDManagerClose(manager, IOOptionBits(0))
+        }
+        hidManagers.removeAll()
+        physicalMotion.setRecording(false)
+        physicalMotion.flush(force: true) { [weak self] bucket, count in
+            self?.store?.record(bucket.metric.category, bucket.metric.name, bucket.metric.source, timeMS: bucket.timeMS, count: count)
+        }
+        mouseAt = -100; padAt = -100; lastScrollAt.removeAll()
         for monitor in monitors { NSEvent.removeMonitor(monitor) }
         monitors.removeAll()
         held.removeAll(); specials.removeAll(); collector?.resetSessions()
@@ -91,6 +106,7 @@ final class StandaloneCapture: NSObject, ObservableObject {
         tap = t; source = s
         CFRunLoopAddSource(CFRunLoopGetMain(), s, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
+        attachHID()
         let gestureMask: NSEvent.EventTypeMask = [.magnify, .rotate, .swipe, .smartMagnify]
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: gestureMask, handler: { [weak self] event in
             MainActor.assumeIsolated { self?.gesture(event) }
@@ -123,6 +139,10 @@ final class StandaloneCapture: NSObject, ObservableObject {
         }
         guard attach() else { status = "无法建立输入监听"; return }
         active = true; status = "独立采集中"
+        physicalMotion.finishReports()
+        physicalMotion.flush { [weak self] bucket, count in
+            self?.store?.record(bucket.metric.category, bucket.metric.name, bucket.metric.source, timeMS: bucket.timeMS, count: count)
+        }
         if let app = NSWorkspace.shared.frontmostApplication,
            let bundle = app.bundleIdentifier, !IsSecureEventInputEnabled() {
             if lastApp == bundle && elapsed > 0 && elapsed < 5 {
@@ -132,6 +152,45 @@ final class StandaloneCapture: NSObject, ObservableObject {
             }
             lastApp = bundle
         } else { lastApp = nil }
+    }
+    private func attachHID() {
+        // Observe only (no device seizure). Mouse and Magic Trackpad matching
+        // follows DeskCat's tested hardware; other devices remain unattributed.
+        for (isPad, vendor, product) in [(false, 0x046D, 0xB034), (true, 0x004C, 0x0265)] {
+            let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(0))
+            IOHIDManagerSetDeviceMatching(m, ["VendorID": vendor, "ProductID": product] as CFDictionary)
+            let elements = [["UsagePage":1,"Usage":0x30],["UsagePage":1,"Usage":0x31],
+                            ["UsagePage":1,"Usage":0x38],["UsagePage":9],["UsagePage":12,"Usage":0x238]]
+            IOHIDManagerSetInputValueMatchingMultiple(m, elements as CFArray)
+            IOHIDManagerRegisterInputValueCallback(m, isPad ? standalonePadHID : standaloneMouseHID,
+                Unmanaged.passUnretained(self).toOpaque())
+            IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            if IOHIDManagerOpen(m, IOOptionBits(0)) == kIOReturnSuccess { hidManagers.append(m) }
+            else { IOHIDManagerUnscheduleFromRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
+        }
+    }
+    fileprivate func hid(_ value: IOHIDValue, isPad: Bool) {
+        guard active, mayCapture, IOHIDValueGetLength(value) <= MemoryLayout<Int>.size else { return }
+        let element = IOHIDValueGetElement(value)
+        let usage = IOHIDElementGetUsage(element), page = IOHIDElementGetUsagePage(element)
+        let v = IOHIDValueGetIntegerValue(value)
+        let now = ProcessInfo.processInfo.systemUptime
+        if v != 0 { if isPad { padAt = now } else { mouseAt = now } }
+        if !isPad, page == 1, usage == 0x30 || usage == 0x31, IOHIDElementIsRelative(element),
+           let device = IOHIDElementGetDevice(element) {
+            let service = IOHIDDeviceGetService(device)
+            if service != 0 {
+                physicalMotion.mouse(device: service, report: IOHIDElementGetReportID(element),
+                    stamp: IOHIDValueGetTimeStamp(value), axis: usage, value: Double(v), recording: true)
+            }
+        }
+    }
+    private func pointerSource(_ event: CGEvent) -> String {
+        let now = ProcessInfo.processInfo.systemUptime
+        if NSEvent(cgEvent: event)?.subtype == .touch { return "trackpad" }
+        if now - mouseAt < 0.12 && mouseAt >= padAt { return "mouse" }
+        if now - padAt < 0.12 { return "trackpad" }
+        return "pointer_unknown"
     }
     private func special(_ name: String) {
         let now = ProcessInfo.processInfo.systemUptime
@@ -187,17 +246,29 @@ final class StandaloneCapture: NSObject, ObservableObject {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             // Quartz alone cannot identify the physical device. Do not label
             // trackpad clicks as mouse clicks or fabricate device attribution.
-            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+            let device = pointerSource(event)
             let name = [0:"Left button",1:"Right button",2:"Middle button",3:"Back",4:"Forward"][button] ?? "Button \(button)"
-            store?.record("pointer_click", name, "pointer_unknown")
+            if device == "trackpad" { collector?.popup(button == 1 ? "PadRight" : "PadTap") }
+            else { store?.record(device == "mouse" ? "mouse_click" : "pointer_click", name, device) }
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            distance("pointer_distance_mpt", "Movement (0.001 pt)", hypot(event.getDoubleValueField(.mouseEventDeltaX), event.getDoubleValueField(.mouseEventDeltaY)), source:lastPointer)
+            distance("pointer_distance_mpt", "Movement (0.001 pt)", hypot(event.getDoubleValueField(.mouseEventDeltaX), event.getDoubleValueField(.mouseEventDeltaY)), source:pointerSource(event))
         case .scrollWheel:
             guard let native = NSEvent(cgEvent: event) else { return }
+            guard native.momentumPhase.isEmpty else { return }
+            let device = pointerSource(event)
+            let now = ProcessInfo.processInfo.systemUptime
+            let horizontal = abs(native.scrollingDeltaX) > abs(native.scrollingDeltaY)
+            let last = lastScrollAt[device] ?? -100
+            lastScrollAt[device] = now
+            if now - last > 0.35 {
+                if device == "trackpad" { collector?.popup("PadVertical") }
+                else { store?.record(device == "mouse" ? "mouse_scroll" : "pointer_scroll", horizontal ? "Horizontal" : "Vertical", device) }
+            }
             let category = native.hasPreciseScrollingDeltas ? "scroll_distance_mpt" : "scroll_distance_mline"
             let unit = native.hasPreciseScrollingDeltas ? "0.001 pt" : "0.001 line"
-            distance(category, "Horizontal (\(unit))", abs(Double(native.scrollingDeltaX)), source:lastPointer)
-            distance(category, "Vertical (\(unit))", abs(Double(native.scrollingDeltaY)), source:lastPointer)
+            distance(category, "Horizontal (\(unit))", abs(Double(native.scrollingDeltaX)), source:pointerSource(event))
+            distance(category, "Vertical (\(unit))", abs(Double(native.scrollingDeltaY)), source:pointerSource(event))
         default: break
         }
     }
@@ -209,4 +280,13 @@ private let standaloneEventCallback: CGEventTapCallBack = { _, type, event, cont
         }
     }
     return Unmanaged.passUnretained(event)
+}
+
+private let standaloneMouseHID: IOHIDValueCallback = { context, result, _, value in
+    guard result == kIOReturnSuccess, let context else { return }
+    MainActor.assumeIsolated { Unmanaged<StandaloneCapture>.fromOpaque(context).takeUnretainedValue().hid(value, isPad: false) }
+}
+private let standalonePadHID: IOHIDValueCallback = { context, result, _, value in
+    guard result == kIOReturnSuccess, let context else { return }
+    MainActor.assumeIsolated { Unmanaged<StandaloneCapture>.fromOpaque(context).takeUnretainedValue().hid(value, isPad: true) }
 }
