@@ -33,6 +33,7 @@ final class StandaloneCapture: NSObject, ObservableObject {
     private var held = Set<Int>()
     private var specials: [String: TimeInterval] = [:]
     private let appActivity = StandaloneAppActivity()
+    private let controllers = StandaloneControllers()
     private var mouseAt: TimeInterval = -100
     private var padAt: TimeInterval = -100
     private var hidManagers: [IOHIDManager] = []
@@ -126,6 +127,7 @@ final class StandaloneCapture: NSObject, ObservableObject {
         monitors.removeAll()
         held.removeAll(); specials.removeAll(); collector?.resetSessions()
         appActivity.stop()
+        controllers.stop()
         active = false
     }
     private func attach() -> Bool {
@@ -177,7 +179,11 @@ final class StandaloneCapture: NSObject, ObservableObject {
         active = true; status = "独立采集中"
         if !wasActive {
             configureRawPad()
-            if let store { appActivity.start(store: store, enabled: { [weak self] in self?.active == true && self?.mayCapture == true }) }
+            if let store {
+                let allowed: () -> Bool = { [weak self] in self?.active == true && self?.mayCapture == true }
+                appActivity.start(store: store, enabled: allowed)
+                controllers.start(store: store, allowed: allowed)
+            }
         }
         physicalMotion.finishReports()
         physicalMotion.flush { [weak self] bucket, count in
