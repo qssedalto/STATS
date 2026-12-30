@@ -309,7 +309,7 @@ final class DeskCatInputCollector {
             count: count
         )
 
-        // Standalone application activity will be connected separately.
+        StandaloneAppActivity.recordInput(store: store, category: category, count: count)
     }
 
     func keyDown(
