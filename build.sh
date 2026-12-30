@@ -11,7 +11,8 @@ swiftc -O -module-cache-path "$output/module-cache" -parse-as-library \
     -lsqlite3 -o "$app/Contents/MacOS/ClipboardAgent"
 codesign --force --sign - "$app/Contents/MacOS/ClipboardAgent"
 swiftc -O -module-cache-path "$output/module-cache" -parse-as-library \
-    -target arm64-apple-macosx26.0 StatsApp.swift -o "$app/Contents/MacOS/KeyCatStats"
+    -target arm64-apple-macosx26.0 StatsApp.swift collector/*.swift \
+    -framework Carbon -framework Cocoa -lsqlite3 -o "$app/Contents/MacOS/KeyCatStats"
 install -m 644 stats.py "$app/Contents/Resources/stats.py"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -20,11 +21,11 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <dict>
     <key>CFBundleIdentifier</key><string>com.local.keycatstats</string>
     <key>CFBundleName</key><string>KeyCat Stats</string>
-    <key>CFBundleDisplayName</key><string>KeyCat 统计归档</string>
+    <key>CFBundleDisplayName</key><string>STATS 独立统计</string>
     <key>CFBundleExecutable</key><string>KeyCatStats</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.1</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>2.0</string>
+    <key>CFBundleVersion</key><string>3</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
