@@ -12,7 +12,7 @@ swiftc -O -module-cache-path "$output/module-cache" -parse-as-library \
 codesign --force --sign - "$app/Contents/MacOS/ClipboardAgent"
 swiftc -O -module-cache-path "$output/module-cache" -parse-as-library \
     -target arm64-apple-macosx26.0 StatsApp.swift collector/*.swift \
-    -framework Carbon -framework Cocoa -lsqlite3 -o "$app/Contents/MacOS/KeyCatStats"
+    -framework Carbon -framework Cocoa -framework IOKit -lsqlite3 -o "$app/Contents/MacOS/KeyCatStats"
 install -m 644 stats.py "$app/Contents/Resources/stats.py"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
