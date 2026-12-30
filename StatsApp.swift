@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 private struct BackupDay: Decodable, Identifiable {
     let day: String
@@ -27,7 +28,9 @@ private enum InputNames {
     }()
 
     static func category(_ raw: String) -> String {
-        mappings["categoryLabels"]?[raw] ?? raw
+        let extra = ["trackpad_contact_ms":"触控板接触时长", "pointer_click":"未识别设备点击", "pointer_scroll":"未识别设备滚动", "app_duration_ms":"应用使用时长", "app_event_activate":"应用切换", "char_daily_keypad":"数字小键盘", "physical_distance_um":"校准物理距离", "physical_distance_estimated_um":"估算物理距离", "raw_distance_mcount":"鼠标 HID 距离", "pointer_distance_mpt":"指针距离", "scroll_distance_mpt":"连续滚动距离", "scroll_distance_mline":"离散滚动距离"]
+        if let title = extra[raw] { return title }
+        return mappings["categoryLabels"]?[raw] ?? raw
     }
 
     static func name(_ raw: String, category: String) -> String {
@@ -126,11 +129,13 @@ struct KeyCatStatsApp: App {
 final class StatsLifecycle: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) { StandaloneCapture.shared.start() }
     func applicationWillTerminate(_ notification: Notification) { StandaloneCapture.shared.stop() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
 private struct StatisticsView: View {
     @ObservedObject private var capture = StandaloneCapture.shared
     @State private var live = true
+    @State private var loginStatus = SMAppService.mainApp.status
     @State private var days: [BackupDay] = []
     @State private var selectedDay: String?
     @State private var summary: DaySummary?
@@ -169,6 +174,22 @@ private struct StatisticsView: View {
                         Text("本机实时库").tag(true)
                         Text("历史归档").tag(false)
                     }.pickerStyle(.segmented).frame(maxWidth: 240)
+                }.padding(.horizontal)
+                HStack {
+                    Toggle("高级触控板采集", isOn: Binding(get: { capture.rawPadEnabled }, set: { capture.setRawPadEnabled($0) }))
+                        .help("使用 macOS 私有多点触控接口；仅保存累计距离和手势，不保存触点坐标。")
+                    Text(capture.rawPadStatus).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle("登录时启动", isOn: Binding(get: { loginStatus == .enabled }, set: { value in
+                        do {
+                            if value { try SMAppService.mainApp.register() }
+                            else { try SMAppService.mainApp.unregister() }
+                        } catch { issue = error.localizedDescription }
+                        loginStatus = SMAppService.mainApp.status
+                    }))
+                    if loginStatus == .requiresApproval {
+                        Button("系统设置") { SMAppService.openSystemSettingsLoginItems() }
+                    }
                 }.padding(.horizontal)
                 if let issue {
                     Label(issue, systemImage: "exclamationmark.triangle")
