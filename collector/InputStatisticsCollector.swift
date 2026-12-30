@@ -271,7 +271,9 @@ final class DeskCatInputCollector {
             timeIntervalSince1970: Double(timeMS) / 1000
         )
 
-        let day = Calendar.current.startOfDay(for: date)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let day = calendar.startOfDay(for: date)
 
         let dayMS = Int64(
             day.timeIntervalSince1970 * 1000
