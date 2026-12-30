@@ -1,0 +1,212 @@
+import Cocoa
+import Carbon
+import Combine
+
+// Standalone policy. No access to DeskCat's live database. Yield to the old
+// collector until its statistics are explicitly disabled; privacy is respected.
+enum DeskCatFeatures {
+    enum Feature { case dailyRewards }
+    static func enabled(_ feature: Feature) -> Bool { false }
+    static func allowsMetric(_ category: String, source: String) -> Bool {
+        UserDefaults.standard.bool(forKey: "standaloneCaptureEnabled")
+    }
+}
+struct DeskCatCaptureDistanceSample: Sendable {
+    let category: String
+    let name: String
+    let source: String
+    let timeMS: Int64
+    let count: Int64
+}
+
+@MainActor
+final class StandaloneCapture: NSObject, ObservableObject {
+    static let shared = StandaloneCapture()
+    @Published private(set) var status = "未启动"
+    @Published private(set) var enabled = UserDefaults.standard.bool(forKey: "standaloneCaptureEnabled")
+    private var store: DeskCatStatisticsStore?
+    private var collector: DeskCatInputCollector?
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var timer: Timer?
+    private var held = Set<Int>()
+    private var specials: [String: TimeInterval] = [:]
+    private var lastApp: String?
+    private var lastTick = ProcessInfo.processInfo.systemUptime
+    private var lastPointer = "pointer_unknown"
+    private var monitors: [Any] = []
+    private var active = false
+
+    private var mayCapture: Bool {
+        guard enabled else { return false }
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.local.keycat").isEmpty {
+            let legacy = UserDefaults(suiteName: "com.local.keycat")
+            if legacy?.bool(forKey: "privacy") == true { return false }
+            // A running old collector owns the stream by default.
+            guard legacy?.object(forKey: "deskcat.feature.inputStatistics") as? Bool == false,
+                  legacy?.object(forKey: "deskcat.feature.appActivity") as? Bool == false else { return false }
+        }
+        return true
+    }
+
+    func start() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        tick()
+    }
+    func setEnabled(_ value: Bool) {
+        enabled = value
+        UserDefaults.standard.set(value, forKey: "standaloneCaptureEnabled")
+        if value && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        tick()
+    }
+    func stop() {
+        timer?.invalidate(); timer = nil
+        detach()
+        store?.finish(); store = nil; collector = nil
+    }
+
+    private func detach() {
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        source = nil; tap = nil
+        for monitor in monitors { NSEvent.removeMonitor(monitor) }
+        monitors.removeAll()
+        held.removeAll(); specials.removeAll(); collector?.resetSessions()
+        active = false; lastApp = nil
+    }
+    private func attach() -> Bool {
+        if tap != nil { return true }
+        let mask = [CGEventType.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown,
+                    .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
+                    .otherMouseDragged, .scrollWheel].reduce(CGEventMask(0)) {
+            $0 | (CGEventMask(1) << $1.rawValue)
+        } | (CGEventMask(1) << 14)
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap,
+            options: .listenOnly, eventsOfInterest: mask, callback: standaloneEventCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()),
+              let s = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0) else { return false }
+        tap = t; source = s
+        CFRunLoopAddSource(CFRunLoopGetMain(), s, .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
+        let gestureMask: NSEvent.EventTypeMask = [.magnify, .rotate, .swipe, .smartMagnify]
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: gestureMask, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.gesture(event) }
+        }) { monitors.append(monitor) }
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: gestureMask, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.gesture(event) }
+            return event
+        }) { monitors.append(monitor) }
+        return true
+    }
+    private func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastTick; lastTick = now
+        guard mayCapture else {
+            if active { detach() }
+            status = enabled ? "暂停：原 DeskCat 仍负责采集或已开启隐私模式" : "采集已暂停"
+            return
+        }
+        guard CGPreflightListenEventAccess() else {
+            if active { detach() }; status = "需要输入监控权限"; return
+        }
+        if store == nil {
+            let folder = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/KeyCat Stats", isDirectory: true)
+            do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]) }
+            catch { status = "无法建立本地数据库目录"; return }
+            let db = DeskCatStatisticsStore(url: folder.appendingPathComponent("StatsStatistics.sqlite"))
+            store = db; collector = DeskCatInputCollector(store: db)
+        }
+        guard attach() else { status = "无法建立输入监听"; return }
+        active = true; status = "独立采集中"
+        if let app = NSWorkspace.shared.frontmostApplication,
+           let bundle = app.bundleIdentifier, !IsSecureEventInputEnabled() {
+            if lastApp == bundle && elapsed > 0 && elapsed < 5 {
+                store?.record("app_duration_ms", bundle, "stats", count: Int64(elapsed * 1000))
+            } else if lastApp != bundle {
+                store?.record("app_event_activate", bundle, "stats")
+            }
+            lastApp = bundle
+        } else { lastApp = nil }
+    }
+    private func special(_ name: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - (specials[name] ?? -100) >= 0.10 else { return }
+        specials[name] = now; collector?.special(name)
+    }
+    private func gesture(_ event: NSEvent) {
+        guard active, mayCapture else { return }
+        switch event.type {
+        case .magnify: collector?.popup("PadZoom")
+        case .rotate: collector?.popup("PadRotate")
+        case .swipe: collector?.popup("PadSwipe")
+        case .smartMagnify: collector?.popup("PadSmartZoom")
+        default: break
+        }
+    }
+    private func distance(_ category: String, _ name: String, _ amount: Double, source: String) {
+        guard amount.isFinite, amount > 0, amount < 1000 else { return }
+        let count = Int64((amount * 1000).rounded())
+        guard count > 0 else { return }
+        store?.record(category, name, source, count: count)
+    }
+    fileprivate func event(_ type: CGEventType, _ event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }; return
+        }
+        guard active, mayCapture else { return }
+        if event.getIntegerValueField(.eventSourceUserData) == 0x4B4341544A4F59 { return }
+        let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        if type == .keyDown || type == .flagsChanged || type.rawValue == 14 {
+            guard !IsSecureEventInputEnabled() else { held.removeAll(); return }
+        }
+        if type.rawValue == 14 {
+            guard let native = NSEvent(cgEvent: event), native.subtype.rawValue == 8 else { return }
+            let data = native.data1
+            guard ((data >> 8) & 0xff) == 0x0a, (data & 1) == 0 else { return }
+            let mapping = [3:"F1",2:"F2",4:"CapsLock",18:"F7",20:"F7",16:"F8",17:"F9",19:"F9",7:"F10",1:"F11",0:"F12"]
+            if let key = mapping[(data >> 16) & 0xffff] { special(key) }
+            return
+        }
+        switch type {
+        case .keyDown:
+            collector?.keyDown(code, event: event, fnHeld: held.contains(63))
+            let function = [122:"F1",120:"F2",99:"F3",118:"F4",96:"F5",97:"F6",98:"F7",100:"F8",101:"F9",109:"F10",103:"F11",111:"F12"]
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0, let name = function[code] { special(name) }
+            if code == 9 && event.flags.contains(.maskCommand) && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { collector?.clipboard("paste") }
+        case .flagsChanged:
+            if code == 57 { special("CapsLock"); return }
+            guard [54,55,56,58,59,60,61,62,63].contains(code) else { return }
+            let down = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+            if down { if held.insert(code).inserted { collector?.modifier(code) } }
+            else { held.remove(code) }
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            // Quartz alone cannot identify the physical device. Do not label
+            // trackpad clicks as mouse clicks or fabricate device attribution.
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            let name = [0:"Left button",1:"Right button",2:"Middle button",3:"Back",4:"Forward"][button] ?? "Button \(button)"
+            store?.record("pointer_click", name, "pointer_unknown")
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            distance("pointer_distance_mpt", "Movement (0.001 pt)", hypot(event.getDoubleValueField(.mouseEventDeltaX), event.getDoubleValueField(.mouseEventDeltaY)), source:lastPointer)
+        case .scrollWheel:
+            guard let native = NSEvent(cgEvent: event) else { return }
+            let category = native.hasPreciseScrollingDeltas ? "scroll_distance_mpt" : "scroll_distance_mline"
+            let unit = native.hasPreciseScrollingDeltas ? "0.001 pt" : "0.001 line"
+            distance(category, "Horizontal (\(unit))", abs(Double(native.scrollingDeltaX)), source:lastPointer)
+            distance(category, "Vertical (\(unit))", abs(Double(native.scrollingDeltaY)), source:lastPointer)
+        default: break
+        }
+    }
+}
+private let standaloneEventCallback: CGEventTapCallBack = { _, type, event, context in
+    if let context {
+        MainActor.assumeIsolated {
+            Unmanaged<StandaloneCapture>.fromOpaque(context).takeUnretainedValue().event(type, event)
+        }
+    }
+    return Unmanaged.passUnretained(event)
+}
