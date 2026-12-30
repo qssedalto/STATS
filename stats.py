@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 VOLUME = Path("/Volumes/Macintosh SSD")
 DEFAULT_ROOT = VOLUME / "Projects.localized/Backup.localized/KeyCat"
 ARCHIVE = "Statistics Daily"
+LIVE_ROOT = Path.home() / "Library/Application Support/KeyCat Stats"
 ZONE = ZoneInfo("Asia/Shanghai")
 TABLES = {
     "input_counts": ("bucket_ms", "category", "name", "source"),
@@ -59,12 +60,19 @@ def open_read(path):
     return db
 
 
+def live_paths(day=None):
+    candidates = [LIVE_ROOT / "StatsStatistics.sqlite"]
+    daily = LIVE_ROOT / "StatsStatistics.daily"
+    candidates.extend(daily.glob("????-??-??.sqlite") if day is None else [daily / f"{day}.sqlite"])
+    return sorted({p.resolve() for p in candidates if p.is_file()})
+
+
 def source_paths(root):
     supports = [
         Path.home() / "Library/Application Support",
         VOLUME / "Library/Application Support",
     ]
-    candidates = set()
+    candidates = set(live_paths())
     for base in supports:
         for app in ("KeyCat", "DeskCat"):
             folder = base / app
@@ -223,7 +231,7 @@ def backup(root, explicit_sources, completed_only):
             raise RuntimeError("另一个备份任务正在运行")
         paths = sorted({p.resolve(strict=True) for p in explicit_sources}) if explicit_sources else source_paths(root)
         if not paths:
-            raise FileNotFoundError("找不到 KeyCat 或 DeskCat 统计数据库")
+            raise FileNotFoundError("找不到 STATS、KeyCat 或 DeskCat 统计数据库")
         sources_by_day = {}
         for source in paths:
             for day in inspect_source(source):
@@ -252,8 +260,41 @@ def list_days(root):
     ]
 
 
-def summarize(root, day):
-    with closing(open_read(root / ARCHIVE / f"{day}.sqlite")) as db:
+def open_day(root, day, live):
+    if not live:
+        return open_read(root / ARCHIVE / f"{day}.sqlite")
+    # The writer partitions in Asia/Shanghai; copy only the selected day.
+    # Merge by original primary key, never modifying the live files.
+    db = sqlite3.connect(":memory:", uri=True, timeout=15)
+    try:
+        db.executescript(SCHEMA)
+        for path in live_paths(day):
+            copy_source(db, path, day)
+        db.execute("INSERT INTO category_summary SELECT category,COUNT(*),SUM(count) FROM statistics_records GROUP BY category")
+        db.execute("INSERT INTO snapshot_info VALUES ('saved_at',?)", (datetime.now(ZONE).isoformat(timespec="seconds"),))
+        db.commit()
+        db.execute("PRAGMA query_only=ON")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def live_days():
+    daily = LIVE_ROOT / "StatsStatistics.daily"
+    days = {}
+    for path in daily.glob("????-??-??.sqlite"):
+        try:
+            day = date.fromisoformat(path.stem).isoformat()
+            days[day] = path.stat().st_size
+        except (OSError, ValueError):
+            continue
+    days.setdefault(datetime.now(ZONE).date().isoformat(), 0)
+    return [{"day": day, "bytes": size} for day, size in sorted(days.items(), reverse=True)]
+
+
+def summarize(root, day, live=False):
+    with closing(open_day(root, day, live)) as db:
         return {
             "categories": [
                 {"category": category, "records": records, "total": total}
@@ -265,8 +306,8 @@ def summarize(root, day):
         }
 
 
-def recent_records(root, day, category):
-    with closing(open_read(root / ARCHIVE / f"{day}.sqlite")) as db:
+def recent_records(root, day, category, live=False):
+    with closing(open_day(root, day, live)) as db:
         recent = [
             dict(zip(("time_ms", "name", "source", "count", "precision_ms"), row))
             for row in db.execute("""
@@ -289,6 +330,7 @@ def recent_records(root, day, category):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=DEFAULT_ROOT, type=Path)
+    parser.add_argument("--live", action="store_true", help="query standalone local data without an external archive")
     commands = parser.add_subparsers(dest="command", required=True)
     backup_command = commands.add_parser("backup")
     backup_command.add_argument("--source", action="append", type=Path, default=[])
@@ -304,11 +346,11 @@ def main():
         if args.command == "backup":
             return backup(args.root, args.source, args.completed_only)
         if args.command == "days":
-            result = list_days(args.root)
+            result = live_days() if args.live else list_days(args.root)
         elif args.command == "summary":
-            result = summarize(args.root, args.day)
+            result = summarize(args.root, args.day, args.live)
         else:
-            result = recent_records(args.root, args.day, args.category)
+            result = recent_records(args.root, args.day, args.category, args.live)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
