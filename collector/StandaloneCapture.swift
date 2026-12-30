@@ -32,8 +32,7 @@ final class StandaloneCapture: NSObject, ObservableObject {
     private var timer: Timer?
     private var held = Set<Int>()
     private var specials: [String: TimeInterval] = [:]
-    private var lastApp: String?
-    private var lastTick = ProcessInfo.processInfo.systemUptime
+    private let appActivity = StandaloneAppActivity()
     private var mouseAt: TimeInterval = -100
     private var padAt: TimeInterval = -100
     private var hidManagers: [IOHIDManager] = []
@@ -126,7 +125,8 @@ final class StandaloneCapture: NSObject, ObservableObject {
         for monitor in monitors { NSEvent.removeMonitor(monitor) }
         monitors.removeAll()
         held.removeAll(); specials.removeAll(); collector?.resetSessions()
-        active = false; lastApp = nil
+        appActivity.stop()
+        active = false
     }
     private func attach() -> Bool {
         if tap != nil { return true }
@@ -155,8 +155,6 @@ final class StandaloneCapture: NSObject, ObservableObject {
         return true
     }
     private func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = now - lastTick; lastTick = now
         guard mayCapture else {
             if active { detach() }
             status = enabled ? "暂停：原 DeskCat 仍负责采集或已开启隐私模式" : "采集已暂停"
@@ -177,20 +175,15 @@ final class StandaloneCapture: NSObject, ObservableObject {
         guard attach() else { status = "无法建立输入监听"; return }
         let wasActive = active
         active = true; status = "独立采集中"
-        if !wasActive { configureRawPad() }
+        if !wasActive {
+            configureRawPad()
+            if let store { appActivity.start(store: store, enabled: { [weak self] in self?.active == true && self?.mayCapture == true }) }
+        }
         physicalMotion.finishReports()
         physicalMotion.flush { [weak self] bucket, count in
             self?.store?.record(bucket.metric.category, bucket.metric.name, bucket.metric.source, timeMS: bucket.timeMS, count: count)
         }
-        if let app = NSWorkspace.shared.frontmostApplication,
-           let bundle = app.bundleIdentifier, !IsSecureEventInputEnabled() {
-            if lastApp == bundle && elapsed > 0 && elapsed < 5 {
-                store?.record("app_duration_ms", bundle, "stats", count: Int64(elapsed * 1000))
-            } else if lastApp != bundle {
-                store?.record("app_event_activate", bundle, "stats")
-            }
-            lastApp = bundle
-        } else { lastApp = nil }
+        appActivity.tick()
     }
     private func attachHID() {
         // Observe only (no device seizure). Mouse and Magic Trackpad matching
@@ -309,7 +302,11 @@ final class StandaloneCapture: NSObject, ObservableObject {
             let device = pointerSource(event)
             let name = [0:"Left button",1:"Right button",2:"Middle button",3:"Back",4:"Forward"][button] ?? "Button \(button)"
             if device == "trackpad" { collector?.popup(button == 1 ? "PadRight" : "PadTap") }
-            else { store?.record(device == "mouse" ? "mouse_click" : "pointer_click", name, device) }
+            else {
+                let category = device == "mouse" ? "mouse_click" : "pointer_click"
+                store?.record(category, name, device)
+                if let store { StandaloneAppActivity.recordInput(store: store, category: category, count: 1) }
+            }
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             distance("pointer_distance_mpt", "Movement (0.001 pt)", hypot(event.getDoubleValueField(.mouseEventDeltaX), event.getDoubleValueField(.mouseEventDeltaY)), source:pointerSource(event))
         case .scrollWheel:
@@ -322,7 +319,11 @@ final class StandaloneCapture: NSObject, ObservableObject {
             lastScrollAt[device] = now
             if now - last > 0.35 {
                 if device == "trackpad" { collector?.popup("PadVertical") }
-                else { store?.record(device == "mouse" ? "mouse_scroll" : "pointer_scroll", horizontal ? "Horizontal" : "Vertical", device) }
+                else {
+                    let category = device == "mouse" ? "mouse_scroll" : "pointer_scroll"
+                    store?.record(category, horizontal ? "Horizontal" : "Vertical", device)
+                    if let store { StandaloneAppActivity.recordInput(store: store, category: category, count: 1) }
+                }
             }
             let category = native.hasPreciseScrollingDeltas ? "scroll_distance_mpt" : "scroll_distance_mline"
             let unit = native.hasPreciseScrollingDeltas ? "0.001 pt" : "0.001 line"
